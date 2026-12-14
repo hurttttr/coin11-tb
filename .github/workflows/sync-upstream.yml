@@ -82,10 +82,14 @@ jobs:
       - name: Commit and push
         if: steps.merge.outputs.changed == 'true'
         run: |
-          if git diff --quiet && git diff --cached --quiet; then
-            echo "合并后无内容变化，不提交"
-            exit 0
+          # strip 脚本可能无改动（上游本次没碰 utils.py），但 merge 本身已产生合并提交，
+          # 也要推上去，否则下次还要重跑一遍同样的事。
+          if ! git diff --quiet || ! git diff --cached --quiet; then
+            git add -A
+            git commit -m "chore: sync upstream $(git rev-parse --short upstream/main) and strip torch"
           fi
-          git add -A
-          git commit -m "chore: sync upstream $(git rev-parse --short upstream/main) and strip torch"
-          git push origin HEAD:main
+          if [ "$(git rev-list --count origin/main..HEAD)" -gt 0 ]; then
+            git push origin HEAD:main
+          else
+            echo "无新提交"
+          fi
