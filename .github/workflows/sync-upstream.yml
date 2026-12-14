@@ -1,0 +1,91 @@
+name: Sync upstream & strip torch
+
+# 上游 czl0325/coin11-tb 更新时，自动同步到本 fork 并重新移除 torch/easyocr。
+#
+# 为什么用定时轮询：GitHub Actions 无法直接监听别人的仓库 push，
+# 只能定期 fetch 上游比对。
+#
+# 为什么不 force push：平台侧 NAS 用 `git pull --ff-only` 更新脚本仓库，
+# 历史必须线性追加。这里用 merge 把上游并进来（产生一个合并提交），
+# 既有上游全部提交，又保留本地改造，远端始终快进可达。
+
+on:
+  schedule:
+    # 每天两次（UTC 01:00 / 13:00，即北京时间 09:00 / 21:00）。上游发版不频繁，够用。
+    - cron: "0 1,13 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # 用内置 token 推回本仓库（同仓库 push 不需要额外 secret）
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream https://github.com/czl0325/coin11-tb.git || true
+          git fetch --no-tags upstream main
+          echo "upstream main = $(git rev-parse --short upstream/main)"
+
+      - name: Merge upstream into main
+        id: merge
+        run: |
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "已包含上游全部提交，无需同步"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # 冲突策略：上游优先（脚本逻辑以上游为准），本地改造随后由脚本重新应用。
+          # 这样上游改 utils.py 也不会卡住同步。
+          if ! git merge --no-edit -X theirs upstream/main; then
+            git checkout --theirs -- . || true
+            git add -A
+            git commit --no-edit || true
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Strip torch / easyocr
+        if: steps.merge.outputs.changed == 'true'
+        run: python3 .github/scripts/strip_torch.py
+
+      - name: Verify no torch references remain
+        if: steps.merge.outputs.changed == 'true'
+        run: |
+          if grep -RInE "import torch|easyocr\.Reader|easyocr_reader" utils.py; then
+            echo "::error::utils.py 仍残留 torch/easyocr 引用，拒绝推送"
+            exit 1
+          fi
+          if grep -nE "^\s*easyocr(\s|==|$)" requirements.txt; then
+            echo "::error::requirements.txt 仍声明 easyocr，拒绝推送"
+            exit 1
+          fi
+          echo "检查通过：无 torch/easyocr 残留"
+
+      - name: Commit and push
+        if: steps.merge.outputs.changed == 'true'
+        run: |
+          if git diff --quiet && git diff --cached --quiet; then
+            echo "合并后无内容变化，不提交"
+            exit 0
+          fi
+          git add -A
+          git commit -m "chore: sync upstream $(git rev-parse --short upstream/main) and strip torch"
+          git push origin HEAD:main
