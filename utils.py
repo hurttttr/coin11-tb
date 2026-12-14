@@ -10,14 +10,7 @@ import subprocess
 import ssl
 import urllib.request
 import traceback
-import torch
 import uiautomator2 as u2
-print("PyTorch 版本:", torch.__version__)
-print("CUDA 是否可用:", torch.cuda.is_available())
-if hasattr(torch.backends, "mps"):
-    print("MPS 是否可用:", torch.backends.mps.is_available())
-else:
-    print("MPS 不受支持")
 
 # 正确的SSL禁用方式：赋值为「调用后的上下文对象」，而非函数本身
 original_context = ssl._create_default_https_context
@@ -31,8 +24,37 @@ urllib.request.install_opener(opener)
 
 # from paddleocr import PaddleOCR
 from PIL import Image
-import easyocr
-easyocr_reader = easyocr.Reader(['ch_sim', 'en'], gpu=True)
+
+# OCR 统一走 ddddocr（ONNXRuntime，不依赖 torch）。
+# 旧实现在 import 期就构造 easyocr.Reader 并加载 detection+recognition 两个 torch 模型，
+# 导致任何脚本只要 import utils 就要付 ~540MB 内存和 56 个线程；且全项目只有
+# 支付宝打卡.py 用到 easy_ocr()，find_text_by_easyocr() 更是零调用。
+# 这里改为懒加载单例：不调用 OCR 的脚本完全不付出模型加载成本。
+_ddddocr_recognizer = None
+
+
+def _get_ddddocr():
+    global _ddddocr_recognizer
+    if _ddddocr_recognizer is None:
+        _ddddocr_recognizer = ddddocr.DdddOcr(show_ad=False)
+    return _ddddocr_recognizer
+
+
+def _to_ocr_bytes(image):
+    """把 PIL.Image / numpy.ndarray / bytes 统一转成 ddddocr 可识别的 PNG bytes。
+
+    ddddocr.classification 只接受 bytes（实测传 ndarray 会报「未知图片类型」），
+    而调用方会传三种形态，旧 easyocr 则三种都吃。
+    """
+    if isinstance(image, bytes):
+        return image
+    if isinstance(image, Image.Image):
+        image = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
+    if isinstance(image, np.ndarray):
+        ok, encoded = cv2.imencode(".png", image)
+        if ok:
+            return encoded.tobytes()
+    raise TypeError(f"不支持的 OCR 输入类型: {type(image).__name__}")
 
 
 # 关闭 ppocr 的所有日志（推荐）
@@ -194,8 +216,7 @@ def find_button_multiscale(screen_shot, template_path, scales=np.linspace(0.6, 1
 
 
 def find_text_position(image, text):
-    ocr = ddddocr.DdddOcr(show_ad=False)
-    ocr_result = ocr.classification(image)
+    ocr_result = _get_ddddocr().classification(_to_ocr_bytes(image))
     # 将 OCR 结果按行解析
     lines = ocr_result.split('\n')
     # 遍历每一行，查找目标文本的位置
@@ -208,22 +229,38 @@ def find_text_position(image, text):
     return None
 
 
+_ddddocr_detector = None
+
+
+def _get_ddddocr_det():
+    """文字检测实例（懒加载；det 与 rec 是不同模式，ddddocr 一个实例只能选一种）"""
+    global _ddddocr_detector
+    if _ddddocr_detector is None:
+        _ddddocr_detector = ddddocr.DdddOcr(det=True, show_ad=False)
+    return _ddddocr_detector
+
+
 def find_text_by_easyocr(screenshot, target_text):
-    results = easyocr_reader.readtext(screenshot, detail=1)  # detail=1返回详细信息
-    for bbox, text, confidence in results:
+    """按文字内容找中心点坐标（保留原函数名以兼容调用方；内部改用 ddddocr）。
+
+    先用检测模式拿到文本框，再逐框识别文字；当前项目里该函数零调用，
+    保留是为了以后若恢复使用不必再引回 torch。
+    """
+    data = _to_ocr_bytes(screenshot)
+    image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+    boxes = _get_ddddocr_det().detection(data)
+    for x1, y1, x2, y2 in boxes:
+        x1, y1, x2, y2 = int(x1), int(y1), int(x2), int(y2)
+        crop = image[max(0, y1):y2, max(0, x1):x2]
+        if crop.size == 0:
+            continue
+        ok, encoded = cv2.imencode(".png", crop)
+        if not ok:
+            continue
+        text = _get_ddddocr().classification(encoded.tobytes())
         if target_text in text:
-            print(f"找到文字: '{text}' (置信度: {confidence:.2f})")
-            x_coord = [point[0] for point in bbox]
-            y_coord = [point[1] for point in bbox]
-            x_min = int(min(x_coord))
-            x_max = int(max(x_coord))
-            y_min = int(min(y_coord))
-            y_max = int(max(y_coord))
-            width = x_max - x_min
-            height = y_max - y_min
-            x_center = x_min + width // 2
-            y_center = y_min + height // 2
-            print(f"位置: x={x_min}, y={y_min}, width={width}, height={height}")
+            print(f"找到文字: '{text}'")
+            x_center, y_center = (x1 + x2) // 2, (y1 + y2) // 2
             print(f"中心点: ({x_center}, {y_center})")
             return (x_center, y_center)
     return None
@@ -259,11 +296,8 @@ def check_can_open(d):
 
 
 def easy_ocr(image):
-    if isinstance(image, Image.Image):
-        image = np.array(image)
-    result = easyocr_reader.readtext(image)
-    text = ' '.join([res[1] for res in result])  # 直接拼接文字
-    return text
+    """识别整图文字（保留原函数名；内部改用 ddddocr，不再加载 torch 模型）"""
+    return _get_ddddocr().classification(_to_ocr_bytes(image))
 
 
 # 判断一个字符是否为中文字符

@@ -5,7 +5,6 @@ opencv-python==4.13.0.92
 ddddocr==1.5.6
 # paddleocr==2.10.0
 # paddlepaddle==2.6.2
-easyocr==1.7.2
-# torchaudio==2.10.0
-# torch==2.10.0
-# torchvision==0.25.0
+# OCR 统一用 ddddocr（见 requirements-coin11tb-docker.txt 的 uv 导出）。
+# 已移除 easyocr：它依赖 torch+torchvision，且全项目只有支付宝打卡一处调用；
+# 用户的部署不使用该脚本，移除后 import utils 不再加载 torch 模型。
