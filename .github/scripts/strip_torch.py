@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 import sys
 from pathlib import Path
@@ -119,6 +120,29 @@ def _replace_function(src: str, name: str, new_src: str) -> tuple[str, bool]:
     return "".join(lines[:start] + [new_src.rstrip("\n") + "\n\n\n"] + lines[end:]), True
 
 
+def _code_names(src: str) -> set[str]:
+    """解析 AST，返回代码里真正引用的标识符名（忽略注释与字符串里的同名词）。
+
+    用字符串 grep 会误伤 docstring（如「不依赖 torch」），也会漏掉 `getattr(torch, ...)`
+    这类间接引用；AST 两者都能正确处理。
+    """
+    try:
+        tree = ast.parse(src)
+    except SyntaxError as exc:
+        raise RuntimeError(f"utils.py 语法错误，无法验证: {exc}") from exc
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            names.add(node.value.id)
+        elif isinstance(node, ast.Import):
+            names.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names.add(node.module.split(".")[0])
+    return names
+
+
 def strip_utils() -> bool:
     src = UTILS.read_text(encoding="utf-8")
     if "_get_ddddocr" in src and "easyocr_reader" not in src:
@@ -148,13 +172,12 @@ def strip_utils() -> bool:
     src, _ = _replace_function(src, "easy_ocr", NEW_EASY_OCR)
     src, _ = _replace_function(src, "find_text_by_easyocr", NEW_FIND_TEXT)
 
-    # 5) 残留检查：还引用 easyocr_reader / torch 就是没改干净
-    leftovers = [
-        token for token in ("easyocr_reader", "import torch", "easyocr.Reader")
-        if token in src
-    ]
+    # 5) 残留检查（AST）：代码里还引用 torch / easyocr_reader 就是没改干净。
+    #    注释或 docstring 里出现这些词不算，避免误报。
+    referenced = _code_names(src)
+    leftovers = sorted(referenced & {"torch", "easyocr", "easyocr_reader"})
     if leftovers:
-        raise RuntimeError(f"改造后仍存在 {leftovers}，请人工检查 utils.py")
+        raise RuntimeError(f"改造后代码仍引用 {leftovers}，请人工检查 utils.py")
 
     if src == original:
         return False
