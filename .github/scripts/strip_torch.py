@@ -120,16 +120,19 @@ def _replace_function(src: str, name: str, new_src: str) -> tuple[str, bool]:
     return "".join(lines[:start] + [new_src.rstrip("\n") + "\n\n\n"] + lines[end:]), True
 
 
-def _code_names(src: str) -> set[str]:
+BLOCKED = {"torch", "easyocr", "torchvision", "torchaudio"}
+_BLOCKED_REQUIREMENT = re.compile(
+    r"^\s*(?:" + "|".join(sorted(BLOCKED)) + r")(?=[\s<>=!~@;\[(]|$)", re.I
+)
+
+
+def _code_names(src: str, filename: str) -> set[str]:
     """解析 AST，返回代码里真正引用的标识符名（忽略注释与字符串里的同名词）。
 
     用字符串 grep 会误伤 docstring（如「不依赖 torch」），也会漏掉 `getattr(torch, ...)`
     这类间接引用；AST 两者都能正确处理。
     """
-    try:
-        tree = ast.parse(src)
-    except SyntaxError as exc:
-        raise RuntimeError(f"utils.py 语法错误，无法验证: {exc}") from exc
+    tree = ast.parse(src, filename=filename)
     names: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Name):
@@ -145,13 +148,13 @@ def _code_names(src: str) -> set[str]:
 
 def strip_utils() -> bool:
     src = UTILS.read_text(encoding="utf-8")
-    if "_get_ddddocr" in src and "easyocr_reader" not in src:
+    if "_get_ddddocr" in src and not (_code_names(src, UTILS.name) & {"easyocr", "easyocr_reader", "torch"}):
         return False  # 已改造
 
     original = src
     # 1) 去掉顶层 torch / easyocr 的 import 与 Reader 初始化
-    src = re.sub(r"(?m)^[ \t]*import torch[ \t]*\n", "", src)
-    src = re.sub(r"(?m)^[ \t]*import easyocr[ \t]*\n", "", src)
+    src = re.sub(r"(?m)^import torch[ \t]*(?:#[^\n]*)?$\n?", "", src)
+    src = re.sub(r"(?m)^import easyocr[ \t]*(?:#[^\n]*)?$\n?", "", src)
     src = re.sub(r"(?m)^[ \t]*easyocr_reader\s*=\s*easyocr\.Reader\([^\n]*\n", "", src)
     src = _VERSION_PRINT_RE.sub("", src)
 
@@ -172,13 +175,6 @@ def strip_utils() -> bool:
     src, _ = _replace_function(src, "easy_ocr", NEW_EASY_OCR)
     src, _ = _replace_function(src, "find_text_by_easyocr", NEW_FIND_TEXT)
 
-    # 5) 残留检查（AST）：代码里还引用 torch / easyocr_reader 就是没改干净。
-    #    注释或 docstring 里出现这些词不算，避免误报。
-    referenced = _code_names(src)
-    leftovers = sorted(referenced & {"torch", "easyocr", "easyocr_reader"})
-    if leftovers:
-        raise RuntimeError(f"改造后代码仍引用 {leftovers}，请人工检查 utils.py")
-
     if src == original:
         return False
     UTILS.write_text(src, encoding="utf-8")
@@ -189,16 +185,29 @@ def strip_requirements() -> bool:
     if not REQUIREMENTS.is_file():
         return False
     lines = REQUIREMENTS.read_text(encoding="utf-8").splitlines(keepends=True)
-    kept = [ln for ln in lines if not re.match(r"\s*easyocr(\s|==|$)", ln)]
+    kept = [ln for ln in lines if not _BLOCKED_REQUIREMENT.match(ln)]
     if len(kept) == len(lines):
         return False
     REQUIREMENTS.write_text("".join(kept), encoding="utf-8")
     return True
 
 
+def verify() -> None:
+    # 即使没有上游更新或 utils.py 已改造，也检查实际要推送的文件。
+    for path in ROOT.glob("*.py"):
+        names = _code_names(path.read_text(encoding="utf-8-sig"), path.name)
+        leftovers = names & (BLOCKED | {"easyocr_reader"})
+        if leftovers:
+            raise RuntimeError(f"{path.name} 仍引用 {sorted(leftovers)}")
+    for line in REQUIREMENTS.read_text(encoding="utf-8").splitlines():
+        if _BLOCKED_REQUIREMENT.match(line):
+            raise RuntimeError(f"requirements.txt 仍声明 {line}")
+
+
 def main() -> int:
     try:
         changed = [strip_utils(), strip_requirements()]
+        verify()
     except Exception as exc:  # noqa: BLE001 - 失败必须让 CI 标红
         print(f"[strip-torch] 失败: {exc}", file=sys.stderr)
         return 1

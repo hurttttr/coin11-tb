@@ -28,7 +28,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout fork
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           fetch-depth: 0
           # 用内置 token 推回本仓库（同仓库 push 不需要额外 secret）
@@ -46,46 +46,22 @@ jobs:
           echo "upstream main = $(git rev-parse --short upstream/main)"
 
       - name: Merge upstream into main
-        id: merge
         run: |
           if git merge-base --is-ancestor upstream/main HEAD; then
             echo "已包含上游全部提交，无需同步"
-            echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # 冲突策略：上游优先（脚本逻辑以上游为准），本地改造随后由脚本重新应用。
           # 这样上游改 utils.py 也不会卡住同步。
-          if ! git merge --no-edit -X theirs upstream/main; then
-            git checkout --theirs -- . || true
-            git add -A
-            git commit --no-edit || true
-          fi
-          echo "changed=true" >> "$GITHUB_OUTPUT"
+          git merge --no-edit -X theirs upstream/main
 
-      - name: Strip torch / easyocr
-        if: steps.merge.outputs.changed == 'true'
+      - name: Strip and verify torch / easyocr
         run: python3 .github/scripts/strip_torch.py
 
-      - name: Verify no torch references remain
-        if: steps.merge.outputs.changed == 'true'
-        run: |
-          if grep -RInE "import torch|easyocr\.Reader|easyocr_reader" utils.py; then
-            echo "::error::utils.py 仍残留 torch/easyocr 引用，拒绝推送"
-            exit 1
-          fi
-          if grep -nE "^\s*easyocr(\s|==|$)" requirements.txt; then
-            echo "::error::requirements.txt 仍声明 easyocr，拒绝推送"
-            exit 1
-          fi
-          echo "检查通过：无 torch/easyocr 残留"
-
       - name: Commit and push
-        if: steps.merge.outputs.changed == 'true'
         run: |
-          # strip 脚本可能无改动（上游本次没碰 utils.py），但 merge 本身已产生合并提交，
-          # 也要推上去，否则下次还要重跑一遍同样的事。
-          if ! git diff --quiet || ! git diff --cached --quiet; then
-            git add -A
+          git add -- utils.py requirements.txt
+          if ! git diff --cached --quiet; then
             git commit -m "chore: sync upstream $(git rev-parse --short upstream/main) and strip torch"
           fi
           if [ "$(git rev-list --count origin/main..HEAD)" -gt 0 ]; then
